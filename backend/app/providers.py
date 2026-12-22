@@ -23,11 +23,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+import time
 
 from .config import get_settings
 
 TAG_RE = re.compile(r"<[^>]+>")
+
+# 控制台 MAPI 入口路径，签名里的 path 用的就是它（不是 body 里的 path）
+MAPI_PATH = "/api/user/app/mapi"
+# 控制台前端写死的签名盐（见 _nuxt/B7ipqrWf.js 的 Br 函数）
+IDR_SIGN_SECRET = "~!@#$%^&*(12345"
+
+
+def build_idr_sign(now_ms: int | None = None, path: str = MAPI_PATH) -> tuple[str, str]:
+    """本地生成一组 x-idr-time / x-idr-sign。
+
+    控制台前端的算法：
+        base = "v1:" + "_t=<ms>" + "path=<path>" + "secret=~!@#$%^&*(12345"
+        sign = "v1:" + MD5(base).hex().upper()
+    它是按毫秒时间戳签的，所以每次请求现算即可，不再需要去浏览器抓、也不会过期。
+    """
+    t = str(now_ms if now_ms is not None else int(time.time() * 1000))
+    base = f"v1:_t={t}path={path}secret={IDR_SIGN_SECRET}"
+    return t, "v1:" + hashlib.md5(base.encode("utf-8")).hexdigest().upper()
 
 PLATFORM_NAMES = {
     "quark": "夸克网盘", "baidu": "百度网盘", "ali": "阿里云盘", "uc": "UC网盘",
@@ -121,18 +141,27 @@ def build_envelope(query: str, platforms: list[str], page: int, page_size: int, 
 
 
 def upstream_headers() -> dict:
-    """上游鉴权头。唯一有效的是 `x-idr-sign`（拆变量实测过，见模块 docstring）。"""
+    """上游鉴权头。
+
+    默认每次请求用本地算法现算 x-idr-time / x-idr-sign（IDR_AUTO_SIGN=true），
+    签名绑定毫秒时间戳，所以不会再过期；只有关掉自动签名时才回退到 .env 里的
+    IDR_SIGN / IDR_TIME 手工签名。
+    """
     settings = get_settings()
-    if not settings.idr_sign:
-        raise UpstreamError("未配置 IDR_SIGN，无法请求上游")
+    if getattr(settings, "idr_auto_sign", True):
+        idr_time, idr_sign = build_idr_sign()
+    else:
+        if not settings.idr_sign:
+            raise UpstreamError("未配置 IDR_SIGN，无法请求上游")
+        idr_time, idr_sign = settings.idr_time, settings.idr_sign
     return {
         "accept": "application/json",
         "content-type": "application/json",
         "origin": "https://www.idatariver.com",
         "referer": "https://www.idatariver.com/",
         "x-idr-locale": "zh-cn",
-        "x-idr-sign": settings.idr_sign,
-        "x-idr-time": settings.idr_time,
+        "x-idr-sign": idr_sign,
+        "x-idr-time": idr_time,
     }
 
 

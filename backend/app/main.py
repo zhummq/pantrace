@@ -76,7 +76,9 @@ if _KEY_PROBLEM:
     log.error("配置异常：%s —— 上游会把无效 key 报成 1005「余额不足」，注意区分", _KEY_PROBLEM)
 else:
     log.info("apikey 自检通过（%s…，长度 %s）", settings.api_key[:12], len(settings.api_key))
-if _SIGN_PROBLEM:
+if settings.idr_auto_sign:
+    log.info("签名已启用本地自动生成（每次请求现算，不依赖 .env 里的 IDR_SIGN/IDR_TIME）")
+elif _SIGN_PROBLEM:
     log.error("配置异常：%s", _SIGN_PROBLEM)
 else:
     log.info("签名已配置（%s…）", settings.idr_sign[:11])

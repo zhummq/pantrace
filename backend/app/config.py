@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     idr_url: str = "https://user.idatariver.com/api/user/app/mapi"
     idr_sign: str = ""
     idr_time: str = ""
+    # 默认 true：每次请求用本地算法现算 x-idr-sign / x-idr-time（绑定毫秒时间戳，
+    # 不会过期）。改成 false 才回退到上面两个手工抓的值。
+    idr_auto_sign: bool = True
     api_key: str = ""
 
     # 官方要求超时 > 60 秒，否则提前中断仍会计费

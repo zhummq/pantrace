@@ -38,6 +38,8 @@ class FakeSettings:
     api_key = "idr_test_key"
     idr_sign = "v1:0123456789abcdef0123456789abcdef"
     idr_time = "1700000000"
+    # 旧测试断言"请求头原样带 .env 里的签名"，这里走手工分支；自动签名另有专门用例
+    idr_auto_sign = False
     # 空 platforms 时兜底的那个盘。默认夸克，和生产配置一致。
     default_platform = "quark"
 
@@ -397,6 +399,37 @@ class TestBilling(HaisouBase):
         self.assertEqual(headers["x-idr-sign"], FakeSettings.idr_sign)
         self.assertEqual(headers["x-idr-time"], FakeSettings.idr_time)
         self.assertIn("User-Agent", headers)
+
+
+class TestAutoSign(HaisouBase):
+    """默认走本地自动签名：每次请求现算，不再依赖 .env 里会过期的手工签名。"""
+
+    def test_sign_algorithm_matches_console(self):
+        """与控制台前端 Br() 同一算法：v1: + MD5("v1:_t=<ms>path=<p>secret=<salt>") 大写。"""
+        from app.providers import build_idr_sign
+
+        t, s = build_idr_sign(1700000000000, "/api/user/app/mapi")
+        self.assertEqual(t, "1700000000000")
+        self.assertEqual(s, "v1:E57439B451397FD642213182C881F388")
+
+    def test_auto_sign_is_fresh_even_when_env_stale(self):
+        class AutoSettings(FakeSettings):
+            idr_auto_sign = True
+
+        with patch("app.providers.get_settings", return_value=AutoSettings()):
+            plugin, client = self.make(fake_upstream())
+            run(plugin.fetch(client, "三体", {"platforms": ["quark"], "pages_per_type": 1}))
+
+        from app.providers import build_idr_sign
+
+        headers = client.calls[0]["headers"]
+        # 时间戳是毫秒级，签名必须和这次的时间戳对得上，且不用 .env 里那份旧的
+        self.assertNotEqual(headers["x-idr-sign"], FakeSettings.idr_sign)
+        self.assertEqual(
+            headers["x-idr-sign"],
+            build_idr_sign(int(headers["x-idr-time"]))[1],
+        )
+        self.assertGreater(len(headers["x-idr-time"]), 10)
 
 
 # ---------------- 失败必须与"零结果"分开 ----------------

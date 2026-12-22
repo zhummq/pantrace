@@ -65,7 +65,7 @@ cd frontend
 npm run dev
 ```
 
-首次跑之前确认 `backend/.env` 里 `API_KEY`、`IDR_SIGN`、`IDR_TIME` 三项都已填。
+首次跑之前确认 `backend/.env` 里 `API_KEY` 已填。`IDR_SIGN` / `IDR_TIME` 默认不用填：`IDR_AUTO_SIGN=true` 会每次请求本地现算签名（不会过期）。
 
 ## 接口
 
@@ -714,19 +714,25 @@ clone 下来的东西**没有**（都不在 git 里，需要手动补）：
 ```bash
 cd /opt/pantrace
 cp backend/.env.example backend/.env
-vim backend/.env          # 填 API_KEY、IDR_SIGN、IDR_TIME 三项
+vim backend/.env          # 填 API_KEY（IDR_SIGN / IDR_TIME 默认不用填）
 chmod 600 backend/.env    # 里面是钱和凭据，别人别读
 ```
 
-三个必填项：
+必填一项：
 
 | 变量 | 说明 |
 |---|---|
 | `API_KEY` | `idr_` 开头的 36 位 key |
-| `IDR_SIGN` | `v1:` + 32 位十六进制，浏览器控制台抓的签名 |
-| `IDR_TIME` | 与签名同一次请求里的 `x-idr-time` |
 
-`IDR_SIGN` 会过期。过期后搜索会返回「IDR 签名已失效（1004）」，重新抓法：
+签名相关：
+
+| 变量 | 说明 |
+|---|---|
+| `IDR_AUTO_SIGN` | 默认 `true`：每次请求用控制台同一套算法（`v1:` + MD5(`v1:_t=<ms>path=/api/user/app/mapi secret=…`) 大写）本地现算 `x-idr-sign` / `x-idr-time`，**绑定毫秒时间戳，不会过期** |
+| `IDR_SIGN` | 仅 `IDR_AUTO_SIGN=false` 时使用：`v1:` + 32 位十六进制，浏览器控制台抓的签名 |
+| `IDR_TIME` | 仅 `IDR_AUTO_SIGN=false` 时使用：与签名同一次请求里的 `x-idr-time`（毫秒时间戳） |
+
+手工模式（`IDR_AUTO_SIGN=false`）下 `IDR_SIGN` 会过期，过期后搜索会返回「IDR 签名已失效（1004）」，重新抓法：
 
 > 控制台随便搜一次 → F12 → Network → 找 `mapi` 请求 → 复制请求头 `x-idr-sign` 和 `x-idr-time` → 填进 `.env` → 重启服务
 
