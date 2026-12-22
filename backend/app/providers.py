@@ -1,53 +1,27 @@
-"""上游协议层：请求体拼装 + 鉴权头 + 返回归一化。
+"""上游协议层：请求拼装 + 鉴权 + 返回归一化。
 
 **这里不发请求。** 取数已经统一走 `app/search/plugins/`（pansou 插件机制），
 本模块只提供"怎么跟这条上游说话"的三件事，插件和探针共用同一份口径：
 
 | 函数 | 作用 |
 |---|---|
-| `build_envelope()` | 拼 path / method / params（含 apikey、searchIn、分页、平台筛选） |
-| `upstream_headers()` | 鉴权头，唯一有效的是 `x-idr-sign` |
+| `build_request()` | 拼直连 URL（apikey 在 query string）+ JSON body（查询参数） |
+| `upstream_headers()` | 请求头（不需要签名，带正常 UA/origin/referer 即可） |
 | `normalize_payload()` | 校验 code（1004/1005 分人话）+ 字段归一化 |
 
-为什么不把这些留在插件里：pansou 的插件是"一个源一个文件"，而这条上游的
-参数与错误码是所有源共用的（以后接别的上游也是同样三件事）。写在插件里，
-加第二个源时就会出现第二份 envelope 拼装，迟早漂移成两套行为。
-
-鉴权实测结论（拆变量验证过）：
-- 只带 sid、去掉 cf_clearance：✅ 通
-- 带 sid + cf_clearance、去掉签名：❌ code 1004 illegal request
-- 什么 cookie 都不带、只有签名：✅ 通
-即 cf_clearance 和 sid 都不需要，唯一有效的是 x-idr-sign。
-签名会过期，过期返回 code 1004，需要在浏览器重新抓一份写进 .env。
+鉴权走的是 iDataRiver 文档里的公开直连接口：`POST https://apiok.us{path}?apikey=...`，
+实测只带 apikey + 常规请求头就能通，**不需要 x-idr-sign / x-idr-time，也不需要 cookie**。
+`x-idr-sign` 那套只是平台控制台代理 `/api/user/app/mapi` 的前端防刷签名。
 """
 
 from __future__ import annotations
 
-import hashlib
 import re
-import time
+from urllib.parse import quote
 
 from .config import get_settings
 
 TAG_RE = re.compile(r"<[^>]+>")
-
-# 控制台 MAPI 入口路径，签名里的 path 用的就是它（不是 body 里的 path）
-MAPI_PATH = "/api/user/app/mapi"
-# 控制台前端写死的签名盐（见 _nuxt/B7ipqrWf.js 的 Br 函数）
-IDR_SIGN_SECRET = "~!@#$%^&*(12345"
-
-
-def build_idr_sign(now_ms: int | None = None, path: str = MAPI_PATH) -> tuple[str, str]:
-    """本地生成一组 x-idr-time / x-idr-sign。
-
-    控制台前端的算法：
-        base = "v1:" + "_t=<ms>" + "path=<path>" + "secret=~!@#$%^&*(12345"
-        sign = "v1:" + MD5(base).hex().upper()
-    它是按毫秒时间戳签的，所以每次请求现算即可，不再需要去浏览器抓、也不会过期。
-    """
-    t = str(now_ms if now_ms is not None else int(time.time() * 1000))
-    base = f"v1:_t={t}path={path}secret={IDR_SIGN_SECRET}"
-    return t, "v1:" + hashlib.md5(base.encode("utf-8")).hexdigest().upper()
 
 PLATFORM_NAMES = {
     "quark": "夸克网盘", "baidu": "百度网盘", "ali": "阿里云盘", "uc": "UC网盘",
@@ -61,12 +35,12 @@ UA = (
     "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 )
 
-# 上游 body 里的固定路径，与 apikey 无关，改动需同步控制台
+# 直连接口的固定路径，改动需同步上游文档
 UPSTREAM_PATH = "/api/b9d1/search"
 
 
 class UpstreamError(RuntimeError):
-    """上游失败。code 保留上游原始返回码，便于上层判断是不是签名过期。"""
+    """上游失败。code 保留上游原始返回码，便于上层判断是不是权限/余额问题。"""
 
     def __init__(self, message: str, code: int | None = None):
         super().__init__(message)
@@ -120,14 +94,17 @@ def _normalize(data: dict, page: int, page_size: int) -> dict:
     }
 
 
-def build_envelope(query: str, platforms: list[str], page: int, page_size: int, scope: str) -> dict:
-    """拼上游请求体。
+def build_request(
+    query: str, platforms: list[str], page: int, page_size: int, scope: str
+) -> tuple[str, dict]:
+    """拼直连请求：返回 (完整 URL, JSON body)。
 
+    apikey 放 query string（上游文档要求），body 只放检索参数。
     插件层（`app/search/plugins/haisou.py`）与探针共用这一份参数拼装，
     避免"某处少传一个字段就搜出另一批结果"这种漂移。
     """
+    settings = get_settings()
     params = {
-        "apikey": get_settings().api_key,
         "query": query,
         "searchIn": scope if scope in ("title", "all") else "title",
         "page": page,
@@ -137,43 +114,35 @@ def build_envelope(query: str, platforms: list[str], page: int, page_size: int, 
     if platforms:
         params["platforms"] = platforms
 
-    return {"path": UPSTREAM_PATH, "method": "POST", "params": params}
+    base = (settings.idr_url or "https://apiok.us").rstrip("/")
+    url = f"{base}{UPSTREAM_PATH}?apikey={quote(settings.api_key, safe='')}"
+    return url, params
 
 
 def upstream_headers() -> dict:
-    """上游鉴权头。
+    """上游请求头。
 
-    默认每次请求用本地算法现算 x-idr-time / x-idr-sign（IDR_AUTO_SIGN=true），
-    签名绑定毫秒时间戳，所以不会再过期；只有关掉自动签名时才回退到 .env 里的
-    IDR_SIGN / IDR_TIME 手工签名。
+    直连接口只认 apikey，不需要 x-idr-sign / x-idr-time。带上常规的
+    origin/referer 和 User-Agent（插件层会补 UA），避免被 Cloudflare 当脚本拦掉。
     """
-    settings = get_settings()
-    if getattr(settings, "idr_auto_sign", True):
-        idr_time, idr_sign = build_idr_sign()
-    else:
-        if not settings.idr_sign:
-            raise UpstreamError("未配置 IDR_SIGN，无法请求上游")
-        idr_time, idr_sign = settings.idr_time, settings.idr_sign
     return {
         "accept": "application/json",
         "content-type": "application/json",
         "origin": "https://www.idatariver.com",
         "referer": "https://www.idatariver.com/",
         "x-idr-locale": "zh-cn",
-        "x-idr-sign": idr_sign,
-        "x-idr-time": idr_time,
     }
 
 
 def normalize_payload(data: dict, page: int, page_size: int) -> dict:
     """校验上游返回码 + 归一化。
 
-    错误码在这里统一分出人话，插件层直接复用：1004 签名过期、1005 apikey
+    错误码在这里统一分出人话，插件层直接复用：1004 权限不足、1005 apikey
     无效/余额不足，两者都不是"重试能好"的错误。
     """
     code = _to_int(data.get("code"), -1)
     if code == 1004:
-        raise UpstreamError("IDR 签名已失效（1004），需在浏览器重新抓取 X-IDR-Sign 写入 .env", code=1004)
+        raise UpstreamError("上游权限不足（1004），检查 apikey 是否有该接口权限", code=1004)
     if code == 1005:
         raise UpstreamError("上游判定 apikey 无效或余额不足（1005）", code=1005)
     if code != 0:

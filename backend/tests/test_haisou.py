@@ -31,15 +31,11 @@ from app.search.pool import WorkerPool
 
 
 class FakeSettings:
-    idr_url = "https://idr.test/api/user/app/mapi"
+    idr_url = "https://apiok.us"
     request_timeout = 75.0
     connect_timeout = 25.0
     max_page_size = 50
     api_key = "idr_test_key"
-    idr_sign = "v1:0123456789abcdef0123456789abcdef"
-    idr_time = "1700000000"
-    # 旧测试断言"请求头原样带 .env 里的签名"，这里走手工分支；自动签名另有专门用例
-    idr_auto_sign = False
     # 空 platforms 时兜底的那个盘。默认夸克，和生产配置一致。
     default_platform = "quark"
 
@@ -80,14 +76,14 @@ class FakeClient:
         return result
 
     def params(self, index: int = 0) -> dict:
-        return self.calls[index]["json"]["params"]
+        return self.calls[index]["json"]
 
     def platforms(self) -> list[str]:
         """每个请求各自要的平台（插件保证一次请求只带一个平台）。"""
-        return [c["json"]["params"]["platforms"][0] for c in self.calls]
+        return [c["json"]["platforms"][0] for c in self.calls]
 
     def pages(self) -> list[int]:
-        return [c["json"]["params"]["page"] for c in self.calls]
+        return [c["json"]["page"] for c in self.calls]
 
 
 # ---------------- 假数据 ----------------
@@ -141,7 +137,7 @@ def fake_upstream(pwd: str | None = "abcd", files: int = 3, size: int = 1024**3)
     这是本插件全部复杂度的来源，mock 必须还原它，否则"结果平台混不混合"测不出来。
     """
     def handler(env):
-        params = env["params"]
+        params = env
         platform = params["platforms"][0]
         page = params["page"]
         key = f"{platform}{page}"
@@ -231,7 +227,7 @@ class TestTaskMatrix(HaisouBase):
         plugin, client = self.make(fake_upstream())
         run(plugin.fetch(client, "三体", {}))
         for call in client.calls:
-            self.assertEqual(len(call["json"]["params"]["platforms"]), 1)
+            self.assertEqual(len(call["json"]["platforms"]), 1)
 
     def test_multi_platform_selection_mixes_results(self):
         """用户自己勾了多个盘，才按 `平台 × 页` 矩阵并发查，结果才会混合。
@@ -358,7 +354,10 @@ class TestParams(HaisouBase):
         self.assertEqual(params["page"], 1)
         self.assertEqual(params["pageSize"], H.DEFAULT_PAGE_SIZE)
         self.assertEqual(params["platforms"], ["quark"])
-        self.assertEqual(client.calls[0]["json"]["path"], "/api/b9d1/search")
+        # apikey 在 query string，body 里不再带 apikey
+        url = client.calls[0]["url"]
+        self.assertIn("/api/b9d1/search?apikey=idr_test_key", url)
+        self.assertNotIn("apikey", params)
 
     def test_ext_overrides(self):
         plugin, client = self.make(fake_upstream())
@@ -392,44 +391,22 @@ class TestBilling(HaisouBase):
         self.assertEqual(client.calls[0]["timeout"], FakeSettings.request_timeout)
         self.assertGreater(client.calls[0]["timeout"], 60)
 
-    def test_headers_carry_signature(self):
+    def test_direct_api_headers_have_no_signature(self):
         plugin, client = self.make(fake_upstream())
         run(plugin.fetch(client, "三体", {}))
         headers = client.calls[0]["headers"]
-        self.assertEqual(headers["x-idr-sign"], FakeSettings.idr_sign)
-        self.assertEqual(headers["x-idr-time"], FakeSettings.idr_time)
+        self.assertNotIn("x-idr-sign", headers)
+        self.assertNotIn("x-idr-time", headers)
+        self.assertEqual(headers["content-type"], "application/json")
         self.assertIn("User-Agent", headers)
+        self.assertIn("origin", headers)
 
-
-class TestAutoSign(HaisouBase):
-    """默认走本地自动签名：每次请求现算，不再依赖 .env 里会过期的手工签名。"""
-
-    def test_sign_algorithm_matches_console(self):
-        """与控制台前端 Br() 同一算法：v1: + MD5("v1:_t=<ms>path=<p>secret=<salt>") 大写。"""
-        from app.providers import build_idr_sign
-
-        t, s = build_idr_sign(1700000000000, "/api/user/app/mapi")
-        self.assertEqual(t, "1700000000000")
-        self.assertEqual(s, "v1:E57439B451397FD642213182C881F388")
-
-    def test_auto_sign_is_fresh_even_when_env_stale(self):
-        class AutoSettings(FakeSettings):
-            idr_auto_sign = True
-
-        with patch("app.providers.get_settings", return_value=AutoSettings()):
-            plugin, client = self.make(fake_upstream())
-            run(plugin.fetch(client, "三体", {"platforms": ["quark"], "pages_per_type": 1}))
-
-        from app.providers import build_idr_sign
-
-        headers = client.calls[0]["headers"]
-        # 时间戳是毫秒级，签名必须和这次的时间戳对得上，且不用 .env 里那份旧的
-        self.assertNotEqual(headers["x-idr-sign"], FakeSettings.idr_sign)
-        self.assertEqual(
-            headers["x-idr-sign"],
-            build_idr_sign(int(headers["x-idr-time"]))[1],
-        )
-        self.assertGreater(len(headers["x-idr-time"]), 10)
+    def test_direct_url_points_to_apiok(self):
+        plugin, client = self.make(fake_upstream())
+        run(plugin.fetch(client, "三体", {"platforms": ["quark"], "pages_per_type": 1}))
+        url = client.calls[0]["url"]
+        self.assertTrue(url.startswith("https://apiok.us/api/b9d1/search?apikey="))
+        self.assertIn("apikey=idr_test_key", url)
 
 
 # ---------------- 失败必须与"零结果"分开 ----------------
@@ -521,7 +498,7 @@ class TestFailureSemantics(HaisouBase):
         ok = fake_upstream()
 
         def handler(env):
-            if env["params"]["platforms"][0] == "baidu":
+            if env["platforms"][0] == "baidu":
                 return FakeResponse(500, {}, "boom")
             return ok(env)
 

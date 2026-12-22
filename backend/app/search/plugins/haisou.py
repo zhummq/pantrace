@@ -1,7 +1,7 @@
 """haisou 源插件（本项目官方 API 通道）。
 
 **这个文件的骨架是 pansou 的插件机制，取数换成了本项目一直用的 haisou 官方 API
-（idatariver MAPI，apikey + x-idr-sign）。** pansou 原版的网页两阶段实现已经删除，
+（idatariver 直连接口 apiok.us，只需要 apikey）。** pansou 原版的网页两阶段实现已经删除，
 不并存——同一个源挂两条通道会产生两份缓存、两份健康统计，日志里分不清是哪条在报错。
 
 ## 为什么必须换成官方 API
@@ -84,7 +84,7 @@ import time
 import httpx
 
 from ...config import get_settings
-from ...providers import UA, UpstreamError, build_envelope, normalize_payload, upstream_headers
+from ...providers import UA, UpstreamError, build_request, normalize_payload, upstream_headers
 from ..base import BasePlugin
 from ..observe import HttpStatusError, classify_failure
 from ..registry import register
@@ -277,8 +277,8 @@ class HaisouPlugin(BasePlugin):
         scope: str,
         now: float,
     ) -> list[SearchResult]:
-        envelope = build_envelope(keyword, platforms, page, page_size, scope)
-        data = await self._post(client, envelope, where=f"{keyword} 第 {page} 页")
+        url, body = build_request(keyword, platforms, page, page_size, scope)
+        data = await self._post(client, url, body, where=f"{keyword} 第 {page} 页")
 
         # 先看业务码，再看结构。顺序不能反：1004/1005 这类响应**根本没有 result**，
         # 先判结构会把"签名过期"报成"上游改版"，把人往错的方向带。
@@ -369,7 +369,9 @@ class HaisouPlugin(BasePlugin):
 
     # ---------- HTTP ----------
 
-    async def _post(self, client: httpx.AsyncClient, envelope: dict, where: str = "") -> dict:
+    async def _post(
+        self, client: httpx.AsyncClient, url: str, body: dict, where: str = ""
+    ) -> dict:
         settings = get_settings()
         headers = dict(upstream_headers())
         headers["User-Agent"] = UA
@@ -381,8 +383,8 @@ class HaisouPlugin(BasePlugin):
 
             try:
                 resp = await client.post(
-                    settings.idr_url,
-                    json=envelope,
+                    url,
+                    json=body,
                     headers=headers,
                     # 官方要求 > 60 秒，否则提前中断照样计费。
                     # 共享客户端默认 30 秒，这里必须显式覆盖。

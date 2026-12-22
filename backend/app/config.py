@@ -21,16 +21,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # ---- 上游：idatariver 控制台 MAPI（唯一通道）----
-    # 鉴权只认 x-idr-sign，cookie 不需要。签名会过期，过期返回 code 1004。
-    # 抓法：浏览器打开控制台任意一次搜索，F12 → Network → 该请求的
-    #       x-idr-sign / x-idr-time 两个请求头，原样填进来。
-    idr_url: str = "https://user.idatariver.com/api/user/app/mapi"
-    idr_sign: str = ""
-    idr_time: str = ""
-    # 默认 true：每次请求用本地算法现算 x-idr-sign / x-idr-time（绑定毫秒时间戳，
-    # 不会过期）。改成 false 才回退到上面两个手工抓的值。
-    idr_auto_sign: bool = True
+    # ---- 上游：idatariver 直连接口（唯一通道）----
+    # POST {idr_url}/api/b9d1/search?apikey=...，body 放查询参数。
+    # 只需要 apikey，不需要 x-idr-sign / x-idr-time，也不需要 cookie。
+    idr_url: str = "https://apiok.us"
     api_key: str = ""
 
     # 官方要求超时 > 60 秒，否则提前中断仍会计费
@@ -73,7 +67,7 @@ class Settings(BaseSettings):
 
     # ---- 防刷：匿名票据 ----
     # 不收个人信息，票据只按来源 IP 签发，绑定 IP + 短 TTL。
-    # 密钥留空则从 API_KEY|IDR_SIGN 派生（重启不变）；换掉它 = 所有在途票据失效。
+    # 密钥留空则从 API_KEY 派生（重启不变）；换掉它 = 所有在途票据失效。
     ticket_secret: str = ""
     ticket_ttl: int = 300             # 票据有效期秒数，前端会提前自动续
 
@@ -231,7 +225,7 @@ class Settings(BaseSettings):
     # 前端构建产物目录，留空则用 ../frontend/dist
     frontend_dist: str = ""
 
-    @field_validator("api_key", "idr_sign", "idr_time", "proxy_url", mode="after")
+    @field_validator("api_key", "proxy_url", mode="after")
     @classmethod
     def _sanitize(cls, value: str) -> str:
         """去掉首尾空白与不可见字符。
@@ -281,18 +275,6 @@ class Settings(BaseSettings):
             return "API_KEY 前缀不是 idr_"
         if len(key) != 36:
             return f"API_KEY 长度为 {len(key)}，正常应为 36"
-        return ""
-
-    @property
-    def idr_sign_problem(self) -> str:
-        """签名格式自检。只能查形状，查不出是否过期（过期要请求才知道）。"""
-        sign = self.idr_sign
-        if not sign:
-            return "IDR_SIGN 为空，搜索会直接失败"
-        if not sign.startswith("v1:"):
-            return "IDR_SIGN 应以 v1: 开头"
-        if len(sign) != 35:
-            return f"IDR_SIGN 长度为 {len(sign)}，正常应为 35（v1: + 32 位十六进制）"
         return ""
 
     @property

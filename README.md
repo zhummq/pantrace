@@ -65,7 +65,7 @@ cd frontend
 npm run dev
 ```
 
-首次跑之前确认 `backend/.env` 里 `API_KEY` 已填。`IDR_SIGN` / `IDR_TIME` 默认不用填：`IDR_AUTO_SIGN=true` 会每次请求本地现算签名（不会过期）。
+首次跑之前确认 `backend/.env` 里 `API_KEY` 已填。上游走直连 `apiok.us`，只需要 `API_KEY`，不需要 `IDR_SIGN` / `IDR_TIME` 签名。
 
 ## 接口
 
@@ -199,12 +199,12 @@ curl -sG -H "x-ticket: $T" \
 
 1. **不带浏览器 UA → 403**。请求必须带 `User-Agent`。
 2. **`platforms: []` 空数组 → 参数错误**。没有平台筛选时必须整个字段省略。
-3. **apikey 的位置跟着协议走**：控制台 MAPI 是放在请求体的 `params.apikey` 里（外层还套一层 `{path, method, params}`），早期直连套壳时才是 query string。别凭印象改。
+3. **apikey 放 query string**：直连接口是 `POST https://apiok.us/api/b9d1/search?apikey=...`，body 只放 `query/platforms/searchIn/page/pageSize`。不要再去套控制台代理 `/api/user/app/mapi` 的 `{path, method, params}` 外壳。
 4. **httpx 必须显式 `trust_env=False`**。本机环境变量里有 `HTTP_PROXY`，httpx 默认会挂上，于是"直连"实际走了代理、表现为读超时。插件层的客户端统一关了（`search/base.build_clients`），别去掉。
 5. **平台 key 与文档示例不一致**。实测到的是 `quark` / `baidu` / `ali` / `xunlei` / `guangya` / `yidong`，阿里云盘是 `ali` 不是 `aliyun`。平台中文名一律以上游返回的 `platformName` 为准。插件里用的 `Link.type` 是 pansou 口径（`aliyun`），出口由 `search/adapter.py` 换回 `ali`，两套别混。
 6. **上游对连续请求敏感**，同一 query 紧接第二次容易撞 `code 1003`（限流）。处理在插件层：`MAX_CONCURRENCY=5` + `1003 → 429` 退避重试，再加 5 分钟响应缓存挡住重复查询。**`MIN_INTERVAL=2s` 的全局串行排队已经删掉**（那是旧单通道时代的东西，会把多源并发重新串起来、每次搜索白等 2 秒）——别照着老笔记加回去。
-7. **鉴权只认 `x-idr-sign`**。拆变量验证过：只带 `sid` 通，带 `sid`+`cf_clearance` 但去掉签名报 `1004`，完全不带 cookie 只有签名也通。所以后端不需要维护浏览器会话，也不需要存 `cf_clearance`。
-8. **签名会过期**，过期返回 `code 1004`。这条必须报给用户看，不要当成网络错误含糊过去。
+7. **鉴权只需要 `apikey`**。直连 `apiok.us` 实测带 apikey + 常规头（`User-Agent` / `origin` / `referer`）就通，**不需要 `x-idr-sign` / `x-idr-time`，也不需要 cookie**。`x-idr-sign` 只是控制台代理 `/api/user/app/mapi` 的前端防刷签名，签名过期会返回 `code 1004`——那条路已经弃用。
+8. 不过直连仍别漏 `User-Agent`/`origin`/`referer`：少了会被 Cloudflare 直接 403。
 
 ## 接口防刷
 
@@ -220,7 +220,7 @@ curl -sG -H "x-ticket: $T" \
 - **403 自动重试**：票据无效/缺失时 `/api/search` 回 `code 403`，前端收到后强制重领一次再重试；真人基本无感。限流 429 不重试——撞到了就是撞到了，如实提示。
 - **领票接口也限流**：否则脚本可以无限领票把配额刷满 / 撑爆内存。字典膨胀有上限（4096 个 key），超了清掉过期项。
 - **状态全在内存**，重启即清空；多进程部署时每进程各自计数，实际阈值 = 30 × 进程数，接受这个误差。要精确就上 Redis，但这站用不上。
-- **密钥**：`TICKET_SECRET` 留空则从 `API_KEY|IDR_SIGN` 派生，重启不变。主动改它可让所有在途票据立即失效（强制全员重领），正常不用动。
+- **密钥**：`TICKET_SECRET` 留空则从 `API_KEY` 派生，重启不变。主动改它可让所有在途票据立即失效（强制全员重领），正常不用动。
 
 ## 用户行为埋点
 
@@ -714,7 +714,7 @@ clone 下来的东西**没有**（都不在 git 里，需要手动补）：
 ```bash
 cd /opt/pantrace
 cp backend/.env.example backend/.env
-vim backend/.env          # 填 API_KEY（IDR_SIGN / IDR_TIME 默认不用填）
+vim backend/.env          # 填 API_KEY
 chmod 600 backend/.env    # 里面是钱和凭据，别人别读
 ```
 
@@ -724,19 +724,7 @@ chmod 600 backend/.env    # 里面是钱和凭据，别人别读
 |---|---|
 | `API_KEY` | `idr_` 开头的 36 位 key |
 
-签名相关：
-
-| 变量 | 说明 |
-|---|---|
-| `IDR_AUTO_SIGN` | 默认 `true`：每次请求用控制台同一套算法（`v1:` + MD5(`v1:_t=<ms>path=/api/user/app/mapi secret=…`) 大写）本地现算 `x-idr-sign` / `x-idr-time`，**绑定毫秒时间戳，不会过期** |
-| `IDR_SIGN` | 仅 `IDR_AUTO_SIGN=false` 时使用：`v1:` + 32 位十六进制，浏览器控制台抓的签名 |
-| `IDR_TIME` | 仅 `IDR_AUTO_SIGN=false` 时使用：与签名同一次请求里的 `x-idr-time`（毫秒时间戳） |
-
-手工模式（`IDR_AUTO_SIGN=false`）下 `IDR_SIGN` 会过期，过期后搜索会返回「IDR 签名已失效（1004）」，重新抓法：
-
-> 控制台随便搜一次 → F12 → Network → 找 `mapi` 请求 → 复制请求头 `x-idr-sign` 和 `x-idr-time` → 填进 `.env` → 重启服务
-
-前端会把这个提示原样显示给用户，不会假装是网络问题。
+`IDR_URL` 默认 `https://apiok.us`（直连根地址）。直连接口只需要 apikey：`POST {IDR_URL}/api/b9d1/search?apikey=...`，不需要 `x-idr-sign` / `x-idr-time` 签名，也不需要 cookie。上游返回 `code 1004` 是权限不足、`1005` 是余额不足/apikey 无效，前端会原样提示。
 
 `SERVE_FRONTEND` 保持默认 `true`：Nginx 是纯反代，前端页面全靠后端托管（见第 6 节）。改成 false 页面就 404。
 

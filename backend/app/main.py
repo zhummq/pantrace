@@ -49,7 +49,7 @@ tg_channels.init(settings.analytics_path, default_channels=settings.tg_channel_l
 # 防刷：IP 滑动窗口 + 匿名票据。放在所有接口前面，后面 /api/ticket 和
 # /api/search 都用它。密钥留空时跟转存签名一样从 apikey|签名派生。
 guard.init(
-    secret=settings.ticket_secret or f"{settings.api_key}|{settings.idr_sign}",
+    secret=settings.ticket_secret or settings.api_key,
     ttl=settings.ticket_ttl,
     rate_limit=settings.rate_limit_per_minute,
     app_token=settings.app_token,
@@ -71,17 +71,11 @@ else:
 
 # 启动即自检：配置不对时提前吼一声，别等用户搜一次才发现
 _KEY_PROBLEM = settings.api_key_problem
-_SIGN_PROBLEM = settings.idr_sign_problem
 if _KEY_PROBLEM:
     log.error("配置异常：%s —— 上游会把无效 key 报成 1005「余额不足」，注意区分", _KEY_PROBLEM)
 else:
     log.info("apikey 自检通过（%s…，长度 %s）", settings.api_key[:12], len(settings.api_key))
-if settings.idr_auto_sign:
-    log.info("签名已启用本地自动生成（每次请求现算，不依赖 .env 里的 IDR_SIGN/IDR_TIME）")
-elif _SIGN_PROBLEM:
-    log.error("配置异常：%s", _SIGN_PROBLEM)
-else:
-    log.info("签名已配置（%s…）", settings.idr_sign[:11])
+log.info("上游走直连：%s（只需要 apikey，无需签名）", settings.idr_url)
 
 # ---- 搜索源（pansou 插件层）----
 # 白名单加载：ENABLED_SOURCES 为空 = 一个源都不启用。插件自带 4~6 秒窗口和
@@ -282,7 +276,7 @@ if MIRROR_ON:
         resolver.init(
             settings.analytics_path,
             enabled=True,
-            secret=settings.mirror_secret or f"{settings.api_key}|{settings.idr_sign}",
+            secret=settings.mirror_secret or settings.api_key,
             fail_ttl=settings.mirror_fail_ttl,
             link_ttl=settings.mirror_link_minutes * 60,
         )
